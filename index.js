@@ -1,5 +1,5 @@
 /**
- * OpenClaw Skill：禅道工单沉淀（抓取上下文 → LLM 总结 → Word → 飞书）
+ * OpenClaw Skill：禅道工单沉淀（抓取上下文 → LLM 总结 → Markdown → 飞书）
  * 触发：「沉淀工单 [工单ID]」
  */
 require('dotenv').config();
@@ -12,14 +12,6 @@ const https = require('https');
 const axios = require('axios');
 const mammoth = require('mammoth');
 const pdfParse = require('pdf-parse');
-const {
-  Document,
-  Packer,
-  Paragraph,
-  TextRun,
-  HeadingLevel,
-  AlignmentType,
-} = require('docx');
 
 /**
  * OpenClaw 宿主通常提供 `@openclaw/sdk`；公共 npm 可能无此包，故提供最小兼容基类便于本地安装依赖与语法检查。
@@ -585,88 +577,60 @@ async function callOpenAICompatibleChat(userPayloadText) {
 }
 
 async function invokeLlm(ctx, userPayloadText) {
-  if (ctx && typeof ctx.llm?.chat === 'function') {
-    console.log('[zentao-distiller] 使用 ctx.llm.chat');
-    return ctx.llm.chat({
-      system: LLM_SYSTEM_PROMPT,
-      user: userPayloadText,
-    });
-  }
-  if (ctx && typeof ctx.openai?.chat === 'function') {
-    console.log('[zentao-distiller] 使用 ctx.openai.chat');
-    return ctx.openai.chat({
-      system: LLM_SYSTEM_PROMPT,
-      user: userPayloadText,
-    });
-  }
-  return callOpenAICompatibleChat(userPayloadText);
-}
-
-// ---------------------------------------------------------------------------
-// Markdown → docx（轻量：按 ### 分段）
-// ---------------------------------------------------------------------------
-
-function splitMarkdownSections(md) {
-  const lines = String(md).split(/\r?\n/);
-  const sections = [];
-  let curTitle = '摘要';
-  let buf = [];
-  const flush = () => {
-    sections.push({ title: curTitle, body: buf.join('\n').trim() });
-    buf = [];
+  const buildFallbackMarkdown = () => {
+    // 本地/离线兜底：保证也能“写出 md 文件”，内容为结构化占位，后续配置大模型后可替换为真实总结。
+    return [
+      '### 故障现象与场景',
+      '（推断）未配置可用大模型，因此此处保留输入上下文用于后续替换。',
+      '',
+      userPayloadText,
+      '',
+      '### 根因深度剖析',
+      '（推断）未配置可用大模型，因此此处为占位版：建议在配置 `OPENAI_API_KEY` 后重新生成。',
+      '',
+      '### 解决方案与修复动作',
+      '（推断）未配置可用大模型，因此此处为占位版：建议在配置 `OPENAI_API_KEY` 后重新生成。',
+      '',
+      '### 知识点总结',
+      '（推断）未配置可用大模型，因此此处为占位版：建议在配置 `OPENAI_API_KEY` 后重新生成。',
+      '',
+    ].join('\n');
   };
-  for (const line of lines) {
-    const m = /^###\s+(.+)$/.exec(line);
-    if (m) {
-      flush();
-      curTitle = m[1].trim();
-    } else {
-      buf.push(line);
+
+  try {
+    if (ctx && typeof ctx.llm?.chat === 'function') {
+      console.log('[zentao-distiller] 使用 ctx.llm.chat');
+      return ctx.llm.chat({
+        system: LLM_SYSTEM_PROMPT,
+        user: userPayloadText,
+      });
     }
+    if (ctx && typeof ctx.openai?.chat === 'function') {
+      console.log('[zentao-distiller] 使用 ctx.openai.chat');
+      return ctx.openai.chat({
+        system: LLM_SYSTEM_PROMPT,
+        user: userPayloadText,
+      });
+    }
+    return await callOpenAICompatibleChat(userPayloadText);
+  } catch (e) {
+    const msg = e && e.message ? String(e.message) : String(e);
+    if (/缺少 OPENAI_API_KEY|LLM_API_KEY/.test(msg)) {
+      console.warn('[zentao-distiller] 未配置大模型 Key，使用本地 markdown 占位兜底。');
+      return buildFallbackMarkdown();
+    }
+    throw e;
   }
-  flush();
-  return sections;
 }
 
-async function writeDocxFromMarkdown(markdown, outPath) {
-  const sections = splitMarkdownSections(markdown);
-  const children = [];
+// ---------------------------------------------------------------------------
+// Markdown → md（直接写入）
+// ---------------------------------------------------------------------------
 
-  children.push(
-    new Paragraph({
-      children: [
-        new TextRun({ text: '禅道工单经验沉淀', bold: true, size: 32 }),
-      ],
-      heading: HeadingLevel.TITLE,
-      alignment: AlignmentType.CENTER,
-      spacing: { after: 400 },
-    }),
-  );
-
-  for (const s of sections) {
-    children.push(
-      new Paragraph({
-        text: s.title,
-        heading: HeadingLevel.HEADING_2,
-        spacing: { before: 240, after: 120 },
-      }),
-    );
-    const bodyLines = (s.body || '').split(/\r?\n/);
-    for (const bl of bodyLines) {
-      children.push(
-        new Paragraph({
-          children: [new TextRun({ text: bl || ' ' })],
-          spacing: { after: 80 },
-        }),
-      );
-    }
-  }
-
-  const doc = new Document({ sections: [{ children }] });
-  const buf = await Packer.toBuffer(doc);
+async function writeMdFromMarkdown(markdown, outPath) {
   await fs.mkdir(path.dirname(outPath), { recursive: true });
-  await fs.writeFile(outPath, buf);
-  console.log('[zentao-distiller] Word 已写入:', outPath);
+  await fs.writeFile(outPath, String(markdown || ''), 'utf8');
+  console.log('[zentao-distiller] Markdown 已写入:', outPath);
 }
 
 function formatNowCompact() {
@@ -691,7 +655,7 @@ function sanitizeModuleForFileName(bug) {
 function buildOutputFileName(bug, bugId) {
   const mod = sanitizeModuleForFileName(bug);
   const ts = formatNowCompact();
-  return `${mod}-${bugId}-${ts}.docx`;
+  return `${mod}-${bugId}-${ts}.md`;
 }
 
 // ---------------------------------------------------------------------------
@@ -709,7 +673,7 @@ async function replyText(ctx, text) {
   });
 }
 
-async function replyWithLocalDocx(ctx, absPath, displayName) {
+async function replyWithLocalMd(ctx, absPath, displayName) {
   const attempts = [];
 
   if (typeof ctx.reply === 'function') {
@@ -749,7 +713,7 @@ async function replyWithLocalDocx(ctx, absPath, displayName) {
 
   await replyText(
     ctx,
-    `文档已生成，但当前运行环境未成功匹配文件发送 API。\n文件名：${displayName}\n绝对路径：${absPath}\n请由宿主或运维参考 OpenClaw 飞书 outbound 的本地文件发送能力进行对接。`,
+    `Markdown 已生成，但当前运行环境未成功匹配文件发送 API。\n文件名：${displayName}\n绝对路径：${absPath}\n请由宿主或运维参考 OpenClaw 飞书 outbound 的本地文件发送能力进行对接。`,
   );
   return false;
 }
@@ -765,7 +729,7 @@ function extractBugIdFromText(text) {
 }
 
 /**
- * 核心流程：抓取工单 -> 调用 LLM -> 生成 Word
+ * 核心流程：抓取工单 -> 调用 LLM -> 生成 Markdown
  * @param {number|string} bugIdInput 工单 ID
  * @param {object} options
  * @param {object|null} options.ctx OpenClaw 上下文（本地测试可不传）
@@ -815,11 +779,11 @@ async function processTicket(bugIdInput, options = {}) {
     const tmpRoot = options.outputDir || path.join(os.tmpdir(), 'openclaw-zentao-distiller');
     const fname = buildOutputFileName(bug, bugId);
     outPath = path.join(tmpRoot, fname);
-    await writeDocxFromMarkdown(mdReport, outPath);
+    await writeMdFromMarkdown(mdReport, outPath);
 
     if (ctx) {
       await replyText(ctx, `工单 ${bugId} 已生成经验总结文档：${fname}`);
-      await replyWithLocalDocx(ctx, outPath, fname);
+      await replyWithLocalMd(ctx, outPath, fname);
     }
 
     const result = { bugId, fileName: fname, filePath: outPath, markdown: mdReport };
@@ -854,7 +818,7 @@ class ZentaoDistillerSkill extends Skill {
   constructor() {
     super({
       name: 'zentao-distiller',
-      description: '沉淀禅道工单为 Word 并发回飞书',
+      description: '沉淀禅道工单为 Markdown 并发回飞书',
       triggers: [{ type: 'keyword', rule: /沉淀工单/ }],
     });
   }
